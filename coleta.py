@@ -1,264 +1,318 @@
-"""Pipeline ETL de coleta (Web Scraping, PDF Scraping, API e arquivos) para o catálogo."""
-import argparse
-import json
+import gc
 import os
 import re
-import sys
 import threading
 import time
 import unicodedata
-from collections.abc import Mapping
 from datetime import date, datetime
-from pathlib import Path
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from banco import banco, inicializar_banco
-from extracao import extrair, normalizar_nivel, sugerir, sugerir_de_pdf
+from banco import banco
+from extracao import extrair_pdf
+from fontes.ache import coletar_ache
+from fontes.cnb import coletar_cnb
+from fontes.pci import coletar_pci
 from opcoes import NIVEIS, UFS
 
-_COLETA_LOCK = threading.Lock()
 _TZ_SP = ZoneInfo("America/Sao_Paulo")
+_COLETA_LOCK = threading.Lock()
 
 
 class EditalEncerradoError(ValueError):
-    """Indica que o prazo de inscrição do edital já passou."""
+    """Indica que o prazo de inscrição do edital já expirou."""
 
 
-def _agora_iso():
-    return datetime.now(_TZ_SP).replace(microsecond=0).isoformat()
-
-
-def _hoje_sp():
+def _hoje_sp() -> date:
     return datetime.now(_TZ_SP).date()
 
 
-def _validar_http_url(link):
-    url = urlsplit(link)
-    return not (
-        url.scheme not in {"https", "http"}
-        or not url.hostname
-        or url.username is not None
-        or any(c.isspace() or c == chr(92) for c in link)
-    )
+def coleta_em_andamento() -> bool:
+    return _COLETA_LOCK.locked()
 
 
-def _norm_texto(valor):
+def _limpar(texto: str, limite: int = 240) -> str:
+    return " ".join((texto or "").split())[:limite]
+
+
+def _normalizar_texto(texto: str) -> str:
     return "".join(
-        c for c in unicodedata.normalize("NFD", str(valor or "").casefold())
+        c for c in unicodedata.normalize("NFD", (texto or "").casefold())
         if not unicodedata.combining(c)
     )
 
 
-def _chave_orgao_normalizada(orgao):
-    """Normaliza o nome do órgão para deduplicar editais iguais vindos de portais diferentes."""
-    txt = _norm_texto(orgao)
-    txt = re.sub(r"\b(?:concurso|publico|processo|seletivo|edital|n|no|de|da|do|dos|das|e)\b", " ", txt)
-    txt = re.sub(r"[^a-z0-9\s]", " ", txt)
-    return " ".join(txt.split())
+def _chave_orgao_normalizada(orgao: str) -> str:
+    texto = (orgao or "").strip()
+    # Remove prefixos jornalísticos como "Concurso ", "Edital ", "Processo Seletivo "
+    texto = re.sub(
+        r"^(?:concurso(?:\s+p[úu]blico)?|processo\s+seletivo|edital(?:\s+de\s+abertura)?)\s+",
+        "",
+        texto,
+        flags=re.IGNORECASE,
+    )
+    # Corta tudo a partir de verbos de notícia ("abre", "sai", "realiza", "lança", "retifica", "reabre")
+    texto = re.split(
+        r"\s+(?:abre|abrem|sai|saiu|realiza|lan[çc]a|retifica|retificam|reabre|tem|é\s+aberto)\b",
+        texto,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    # Remove sufixos como "-SP 2026", "(SP)", "2026/2027"
+    texto = re.sub(r"[-–]\s*[A-Z]{2}\b.*$", "", texto)
+    texto = re.sub(r"\([A-Z]{2}\).*$", "", texto)
+    texto = re.sub(r"\b20\d{2}(?:/20\d{2})?\b.*$", "", texto)
+
+    texto = _normalizar_texto(texto)
+    texto = re.sub(r"[^a-z0-9\s]", " ", texto)
+    stop = {"de", "da", "do", "das", "dos", "e", "em", "para", "com", "estado", "municipal"}
+    tokens = [t for t in texto.split() if t not in stop and len(t) > 1]
+    return " ".join(tokens[:4])
 
 
-def normalizar_edital(registro, origem, *, ignorar_encerrados=True):
-    if not isinstance(registro, Mapping):
-        raise ValueError("Cada concurso deve ser um objeto com os campos do catálogo.")
-    item = {}
-    for chave in ("titulo", "orgao", "uf", "nivel", "prazo", "url"):
-        valor = registro.get(chave)
-        item[chave] = "" if valor is None else str(valor).strip()
-    faltantes = [chave for chave, valor in item.items() if not valor]
-    if faltantes:
-        raise ValueError("Preencha: " + ", ".join(faltantes))
-    item["uf"] = item["uf"].upper()
-    nivel_norm = item["nivel"].capitalize()
-    if nivel_norm not in NIVEIS:
-        nivel_norm = normalizar_nivel(item["nivel"]) or nivel_norm
-    item["nivel"] = nivel_norm
-    if item["uf"] not in UFS or item["nivel"] not in NIVEIS:
-        raise ValueError("Use uma UF e uma escolaridade reconhecidas pelo catálogo.")
-    prazo = item["prazo"]
+def _sigla_orgao(orgao: str) -> str:
+    m = re.match(r"^([A-Z]{2,10})\s*[-–]", (orgao or "").strip())
+    return m.group(1).casefold() if m else ""
+
+
+def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_prazo_futuro: bool = True) -> dict:
+    titulo = _limpar(item.get("titulo"), 220)
+    orgao = _limpar(item.get("orgao"), 180)
+    uf = _limpar(item.get("uf"), 4).upper()
+    nivel = _limpar(item.get("nivel"), 40)
+    prazo = _limpar(item.get("prazo"), 20)
+    url = _limpar(item.get("url"), 500)
+
+    if not titulo or not orgao:
+        raise ValueError("Título e órgão são obrigatórios.")
+    if uf not in UFS:
+        uf = "BR"
+    if nivel not in NIVEIS:
+        nivel = "Vários"
     try:
-        dia = datetime.strptime(prazo, "%d/%m/%Y").date() if "/" in prazo else date.fromisoformat(prazo)
+        dia = date.fromisoformat(prazo)
     except ValueError as exc:
-        raise ValueError("Informe o prazo em AAAA-MM-DD ou DD/MM/AAAA.") from exc
+        raise ValueError("Prazo inválido; use YYYY-MM-DD.") from exc
+    if exigir_prazo_futuro and dia < _hoje_sp():
+        raise EditalEncerradoError(f"Prazo encerrado em {prazo}.")
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("URL oficial inválida.")
 
-    if ignorar_encerrados and dia < _hoje_sp():
-        raise EditalEncerradoError(f"Inscrições encerradas em {dia.isoformat()}.")
+    pdf_url = _limpar(item.get("edital_pdf_url"), 500)
+    if pdf_url and not pdf_url.startswith(("http://", "https://")):
+        pdf_url = ""
 
-    item["prazo"] = dia.isoformat()
-    if not _validar_http_url(item["url"]):
-        raise ValueError("Informe uma URL oficial em HTTP ou HTTPS.")
-    item["origem"] = origem
-    for extra in ("vagas", "remuneracao", "jornada", "localizacao", "requisitos"):
-        val = registro.get(extra)
-        item[extra] = "" if val is None else " ".join(str(val).split())[:300]
-    pdf_url = str(registro.get("edital_pdf_url") or "").strip()
-    item["edital_pdf_url"] = pdf_url if pdf_url and _validar_http_url(pdf_url) else ""
-    item["atualizado_em"] = _agora_iso()
-    return item
-
-
-def ler_fonte(arquivo):
-    extensao = arquivo.suffix.lower()
-    if extensao == ".json":
-        dados = json.loads(arquivo.read_text(encoding="utf-8-sig"))
-        if not isinstance(dados, (list, dict)):
-            raise ValueError("O JSON deve conter um objeto ou uma lista de objetos.")
-        return dados if isinstance(dados, list) else [dados], "JSON"
-    tipos = {".pdf": "pdf", ".html": "html", ".htm": "html"}
-    if extensao not in tipos:
-        raise ValueError("Escolha um arquivo PDF, HTML ou JSON.")
-    tipo = tipos[extensao]
-    conteudo = arquivo.read_bytes()
-    if tipo == "pdf":
-        dados, _ = sugerir_de_pdf(conteudo)
-        return [dados], "PDF"
-    texto = extrair(conteudo, tipo)
-    return [sugerir(texto)], "HTML"
+    return {
+        "titulo": titulo,
+        "orgao": orgao,
+        "uf": uf,
+        "localizacao": _limpar(item.get("localizacao"), 140),
+        "nivel": nivel,
+        "vagas": _limpar(item.get("vagas"), 80),
+        "remuneracao": _limpar(item.get("remuneracao"), 120),
+        "jornada": _limpar(item.get("jornada"), 120),
+        "requisitos": _limpar(item.get("requisitos"), 420),
+        "prazo": prazo,
+        "url": url,
+        "edital_pdf_url": pdf_url,
+        "origem": _limpar(item.get("origem") or origem, 100),
+    }
 
 
-def _buscar_existente(db, item):
-    """Localiza concurso já cadastrado por URL, link do PDF ou órgão normalizado + UF + prazo."""
-    existente = db.execute(
-        """SELECT id, titulo, orgao, prazo, nivel, vagas, remuneracao, jornada, localizacao, requisitos, edital_pdf_url
-           FROM concursos WHERE exemplo = 0 AND (
-               (url != '' AND url = ?)
-               OR (edital_pdf_url != '' AND edital_pdf_url = ?)
-               OR (titulo = ? AND orgao = ? AND uf = ? AND prazo = ?)
-           ) LIMIT 1""",
-        (
-            item["url"],
-            item["edital_pdf_url"],
-            item["titulo"],
-            item["orgao"],
-            item["uf"],
-            item["prazo"],
-        ),
-    ).fetchone()
-    if existente is not None:
-        return existente
+def _buscar_existente(db, dados: dict):
+    row = db.execute("SELECT * FROM concursos WHERE url = ?", (dados["url"],)).fetchone()
+    if row:
+        return row
 
-    orgao_alvo = _chave_orgao_normalizada(item["orgao"])
-    if len(orgao_alvo) >= 5:
-        candidatos = db.execute(
-            """SELECT id, titulo, orgao, prazo, nivel, vagas, remuneracao, jornada, localizacao, requisitos, edital_pdf_url
-               FROM concursos WHERE exemplo = 0 AND uf = ? AND prazo = ?""",
-            (item["uf"], item["prazo"]),
-        ).fetchall()
-        for cand in candidatos:
-            if _chave_orgao_normalizada(cand["orgao"]) == orgao_alvo:
-                return cand
+    if dados["edital_pdf_url"]:
+        row = db.execute(
+            "SELECT * FROM concursos WHERE edital_pdf_url = ?",
+            (dados["edital_pdf_url"],),
+        ).fetchone()
+        if row:
+            return row
+
+    chave_orgao = _chave_orgao_normalizada(dados["orgao"])
+    sigla = _sigla_orgao(dados["orgao"])
+    candidatos = db.execute(
+        "SELECT * FROM concursos WHERE uf = ? AND prazo = ? AND exemplo = 0",
+        (dados["uf"], dados["prazo"]),
+    ).fetchall()
+    for cand in candidatos:
+        orgao_db = _chave_orgao_normalizada(cand["orgao"])
+        if chave_orgao and orgao_db and (
+            orgao_db == chave_orgao
+            or orgao_db in chave_orgao
+            or chave_orgao in orgao_db
+        ):
+            return cand
+        if sigla and sigla == _sigla_orgao(cand["orgao"]):
+            return cand
     return None
 
 
-def _persistir_item(db, item):
-    """Insere ou atualiza concurso existente por chave natural, PDF ou URL, evitando duplicatas."""
-    existente = _buscar_existente(db, item)
-
+def _persistir_item(db, dados: dict, situacao: str) -> tuple[bool, int | None]:
+    existente = _buscar_existente(db, dados)
     if existente is None:
-        cursor = db.execute(
+        cur = db.execute(
             """INSERT INTO concursos
-               (titulo, orgao, uf, nivel, prazo, url, origem, situacao,
-                vagas, remuneracao, jornada, localizacao, requisitos, edital_pdf_url, atualizado_em)
-               VALUES
-               (:titulo, :orgao, :uf, :nivel, :prazo, :url, :origem, 'Publicado',
-                :vagas, :remuneracao, :jornada, :localizacao, :requisitos, :edital_pdf_url, :atualizado_em)""",
-            item,
+               (titulo, orgao, uf, localizacao, nivel, vagas, remuneracao, jornada,
+                requisitos, prazo, url, edital_pdf_url, origem, situacao, exemplo)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+            (
+                dados["titulo"],
+                dados["orgao"],
+                dados["uf"],
+                dados["localizacao"],
+                dados["nivel"],
+                dados["vagas"],
+                dados["remuneracao"],
+                dados["jornada"],
+                dados["requisitos"],
+                dados["prazo"],
+                dados["url"],
+                dados["edital_pdf_url"],
+                dados["origem"],
+                situacao,
+            ),
         )
-        return "inserido", cursor.lastrowid
+        return True, cur.lastrowid
 
-    novos_valores = {
-        "titulo": item["titulo"] or existente["titulo"],
-        "prazo": item["prazo"] or existente["prazo"],
-        "nivel": item["nivel"] if existente["nivel"] == "Vários" and item["nivel"] != "Vários" else existente["nivel"],
-        "vagas": item["vagas"] or existente["vagas"],
-        "remuneracao": item["remuneracao"] or existente["remuneracao"],
-        "jornada": item["jornada"] or existente["jornada"],
-        "localizacao": item["localizacao"] or existente["localizacao"],
-        "requisitos": item["requisitos"] or existente["requisitos"],
-        "edital_pdf_url": item["edital_pdf_url"] or existente["edital_pdf_url"],
-    }
-    mudou = any(novos_valores[k] != existente[k] for k in novos_valores)
-    if mudou:
-        db.execute(
-            """UPDATE concursos SET
-               titulo = :titulo, prazo = :prazo, nivel = :nivel,
-               vagas = :vagas, remuneracao = :remuneracao, jornada = :jornada,
-               localizacao = :localizacao, requisitos = :requisitos,
-               edital_pdf_url = :edital_pdf_url, atualizado_em = :atualizado_em
-               WHERE id = :id""",
-            {**novos_valores, "atualizado_em": item["atualizado_em"], "id": existente["id"]},
-        )
-        return "atualizado", existente["id"]
-    return "igual", existente["id"]
+    novo_nivel = (
+        dados["nivel"]
+        if existente["nivel"] == "Vários" and dados["nivel"] != "Vários"
+        else (existente["nivel"] or dados["nivel"])
+    )
+    nova_origem = (
+        existente["origem"]
+        if dados["origem"] in existente["origem"]
+        else f"{existente['origem']} + {dados['origem']}"[:100]
+    )
+    db.execute(
+        """UPDATE concursos SET
+           localizacao = COALESCE(NULLIF(?, ''), localizacao),
+           nivel = ?,
+           vagas = COALESCE(NULLIF(?, ''), vagas),
+           remuneracao = COALESCE(NULLIF(?, ''), remuneracao),
+           jornada = COALESCE(NULLIF(?, ''), jornada),
+           requisitos = COALESCE(NULLIF(?, ''), requisitos),
+           edital_pdf_url = COALESCE(NULLIF(?, ''), edital_pdf_url),
+           origem = ?,
+           situacao = ?
+           WHERE id = ?""",
+        (
+            dados["localizacao"],
+            novo_nivel,
+            dados["vagas"],
+            dados["remuneracao"],
+            dados["jornada"],
+            dados["requisitos"],
+            dados["edital_pdf_url"],
+            nova_origem,
+            situacao,
+            existente["id"],
+        ),
+    )
+    return False, existente["id"]
 
 
-def importar_lote(registros, origem, *, publicar=False, pular_invalidos=False):
-    """Valida o lote, descarta editais encerrados, persiste com deduplicação e retorna estatísticas."""
-    itens = []
-    for indice, registro in enumerate(registros, start=1):
-        try:
-            itens.append(normalizar_edital(registro, origem, ignorar_encerrados=True))
-        except EditalEncerradoError:
-            # Ignora silenciosamente concursos cujo prazo de inscrição já fechou
-            continue
-        except ValueError as exc:
-            if pular_invalidos:
-                continue
-            raise ValueError(f"Registro {indice}: {exc}") from exc
-
+def importar_lote(itens: list[dict], origem: str = "Coleta automática", publicar: bool = True) -> dict:
+    situacao = "Publicado" if publicar else "Em validação"
     inseridos = 0
     atualizados = 0
+    encerrados = 0
+    erros = []
     novos_ids = []
-    if publicar and itens:
-        inicializar_banco()
-        with banco() as db:
-            for item in itens:
-                acao, row_id = _persistir_item(db, item)
-                if acao == "inserido":
-                    inseridos += 1
-                    novos_ids.append(row_id)
-                elif acao == "atualizado":
-                    atualizados += 1
-    return itens, inseridos, atualizados, novos_ids
+
+    with banco() as db:
+        for idx, item in enumerate(itens, start=1):
+            try:
+                dados = normalizar_edital(item, origem=origem, exigir_prazo_futuro=True)
+            except EditalEncerradoError:
+                encerrados += 1
+                continue
+            except ValueError as exc:
+                erros.append({"item": idx, "erro": str(exc)})
+                continue
+
+            novo, cid = _persistir_item(db, dados, situacao)
+            if novo:
+                inseridos += 1
+                if cid is not None:
+                    novos_ids.append(cid)
+            else:
+                atualizados += 1
+
+    return {
+        "origem": origem,
+        "recebidos": len(itens),
+        "inseridos": inseridos,
+        "atualizados": atualizados,
+        "encerrados_ignorados": encerrados,
+        "erros": erros,
+        "novos_ids": novos_ids,
+    }
 
 
-def importar_catalogo(registros, origem, *, publicar=False):
-    """Compatível com chamadas legadas: valida o lote e retorna (itens, inseridos)."""
-    itens, inseridos, _, _ = importar_lote(registros, origem, publicar=publicar)
-    return itens, inseridos
+def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, detalhes: str = "") -> None:
+    agora = datetime.now(_TZ_SP).isoformat(timespec="seconds")
+    with banco() as db:
+        db.execute(
+            """INSERT INTO coletas (executado_em, origem, encontrados, novos, pdfs_processados, detalhes)
+               VALUES (?,?,?,?,?,?)""",
+            (agora, origem, encontrados, novos, pdfs, _limpar(detalhes, 400)),
+        )
 
 
-def _formatar_mensagem_telegram(conc):
-    """Monta mensagem rica com dados extraídos do web scraping e do PDF scraping."""
+def ultima_coleta():
+    with banco() as db:
+        return db.execute("SELECT * FROM coletas ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def _perfil_combina(perfil, concurso) -> bool:
+    if perfil["uf"] and concurso["uf"] != perfil["uf"]:
+        return False
+    if perfil["nivel"] and concurso["nivel"] not in (perfil["nivel"], "Vários"):
+        return False
+    termos = _normalizar_texto(perfil["q"]).split()
+    if termos:
+        alvo = _normalizar_texto(
+            f"{concurso['titulo']} {concurso['orgao']} {concurso['requisitos']} {concurso['localizacao']}"
+        )
+        if not all(t in alvo for t in termos):
+            return False
+    return True
+
+
+def _formatar_mensagem_telegram(c, prefixo: str = "Novo concurso compatível com seu perfil:") -> str:
     linhas = [
-        "📢 Novo concurso aberto compatível com seu perfil:",
-        f"• {conc['titulo']}",
-        f"• Órgão: {conc['orgao']} ({conc['uf']} · {conc['nivel']})",
+        f"📢 {prefixo}",
+        f"- {c['titulo']}",
+        f"- Órgão: {c['orgao']} ({c['uf']} · {c['nivel']})",
     ]
-    if conc["vagas"]:
-        linhas.append(f"• Vagas: {conc['vagas']}")
-    if conc["remuneracao"]:
-        linhas.append(f"• Remuneração: {conc['remuneracao']}")
-    if conc["localizacao"]:
-        linhas.append(f"• Local: {conc['localizacao']}")
-    if conc["jornada"]:
-        linhas.append(f"• Jornada: {conc['jornada']}")
-    linhas.append(f"• Inscrições até: {conc['prazo']}")
-    if conc["requisitos"]:
-        linhas.append(f"• Detalhes/Requisitos: {conc['requisitos']}")
-    linhas.append(f"• Página do concurso: {conc['url']}")
-    if conc["edital_pdf_url"]:
-        linhas.append(f"• Edital (PDF): {conc['edital_pdf_url']}")
+    if c["vagas"]:
+        linhas.append(f"- Vagas: {c['vagas']}")
+    if c["remuneracao"]:
+        linhas.append(f"- Remuneração: {c['remuneracao']}")
+    if c["localizacao"]:
+        linhas.append(f"- Local: {c['localizacao']}")
+    if c["jornada"]:
+        linhas.append(f"- Jornada: {c['jornada']}")
+    linhas.append(f"- Inscrições até: {c['prazo']}")
+    if c["requisitos"]:
+        linhas.append(f"- Detalhes/Requisitos: {c['requisitos'][:180]}")
+    linhas.append(f"- Página do concurso: {c['url']}")
+    if c["edital_pdf_url"]:
+        linhas.append(f"- Edital (PDF): {c['edital_pdf_url']}")
     return "\n".join(linhas)
 
 
-def notificar_novos_concursos(novos_ids):
-    """Envia avisos via Telegram para perfis compatíveis quando CAIO_NOTIFICAR_TELEGRAM=1."""
-    if not novos_ids or os.getenv("CAIO_NOTIFICAR_TELEGRAM") != "1":
+def notificar_novos_concursos(concurso_ids: list[int]) -> int:
+    if not concurso_ids:
         return 0
     token = os.getenv("TEL_TOKEN", "").strip()
     if not token:
         return 0
+
     try:
         import telebot
     except ImportError:
@@ -266,384 +320,210 @@ def notificar_novos_concursos(novos_ids):
 
     bot = telebot.TeleBot(token)
     enviados = 0
-    agora = _agora_iso()
-    hoje_iso = _hoje_sp().isoformat()
+    hoje_str = _hoje_sp().isoformat()
+
     with banco() as db:
         perfis = db.execute(
-            "SELECT id, nome, q, uf, nivel, telegram_chat_id FROM perfis WHERE avisos_telegram = 1 AND telegram_chat_id IS NOT NULL"
+            "SELECT * FROM perfis WHERE avisos_telegram = 1 AND telegram_chat_id IS NOT NULL"
         ).fetchall()
-        placeholders = ",".join("?" for _ in novos_ids)
+        if not perfis:
+            return 0
+        placeholders = ",".join("?" for _ in concurso_ids)
         concursos = db.execute(
             f"SELECT * FROM concursos WHERE id IN ({placeholders}) AND situacao = 'Publicado' AND prazo >= ?",
-            (*novos_ids, hoje_iso),
+            (*concurso_ids, hoje_str),
         ).fetchall()
-        for perfil in perfis:
-            chat_id = perfil["telegram_chat_id"]
-            termos = _norm_texto(perfil["q"]).split()
-            for conc in concursos:
-                if perfil["uf"] and conc["uf"] != perfil["uf"]:
+
+        for c in concursos:
+            for p in perfis:
+                if not _perfil_combina(p, c):
                     continue
-                if perfil["nivel"] and conc["nivel"] != "Vários" and conc["nivel"] != perfil["nivel"]:
-                    continue
-                alvo = _norm_texto(
-                    f"{conc['titulo']} {conc['orgao']} {conc['requisitos']} {conc['localizacao']}"
-                )
-                if not all(t in alvo for t in termos):
-                    continue
+                chat_id = p["telegram_chat_id"]
                 ja_enviado = db.execute(
                     "SELECT 1 FROM notificacoes_enviadas WHERE concurso_id = ? AND chat_id = ?",
-                    (conc["id"], chat_id),
+                    (c["id"], chat_id),
                 ).fetchone()
                 if ja_enviado:
                     continue
-                texto = _formatar_mensagem_telegram(conc)
                 try:
-                    bot.send_message(chat_id, texto, disable_web_page_preview=True)
+                    bot.send_message(
+                        chat_id,
+                        _formatar_mensagem_telegram(c),
+                        disable_web_page_preview=True,
+                    )
                     db.execute(
-                        "INSERT OR IGNORE INTO notificacoes_enviadas (concurso_id, chat_id, enviado_em) VALUES (?, ?, ?)",
-                        (conc["id"], chat_id, agora),
+                        "INSERT OR IGNORE INTO notificacoes_enviadas (concurso_id, chat_id, enviado_em) VALUES (?,?,?)",
+                        (c["id"], chat_id, datetime.now(_TZ_SP).isoformat(timespec="seconds")),
                     )
                     enviados += 1
                 except Exception:
                     continue
     return enviados
 
-def notificar_catalogo_para_chat(chat_id):
-    """Envia todos os concursos abertos do catálogo ainda não notificados para um chat_id."""
-    if os.getenv("CAIO_NOTIFICAR_TELEGRAM") != "1":
+
+def _enviar_catalogo_para_perfis(perfis) -> int:
+    if not perfis:
         return 0
     token = os.getenv("TEL_TOKEN", "").strip()
     if not token:
         return 0
+
     try:
         import telebot
     except ImportError:
         return 0
 
-    agora = _agora_iso()
-    hoje_iso = _hoje_sp().isoformat()
+    bot = telebot.TeleBot(token)
+    enviados = 0
+    hoje_str = _hoje_sp().isoformat()
+
     with banco() as db:
-        perfil = db.execute(
-            "SELECT id, q, uf, nivel FROM perfis WHERE telegram_chat_id = ? AND avisos_telegram = 1 LIMIT 1",
+        concursos = db.execute(
+            "SELECT * FROM concursos WHERE situacao = 'Publicado' AND exemplo = 0 AND prazo >= ? ORDER BY prazo, id",
+            (hoje_str,),
+        ).fetchall()
+
+        for p in perfis:
+            chat_id = p["telegram_chat_id"]
+            if not chat_id:
+                continue
+            for c in concursos:
+                if not _perfil_combina(p, c):
+                    continue
+                ja_enviado = db.execute(
+                    "SELECT 1 FROM notificacoes_enviadas WHERE concurso_id = ? AND chat_id = ?",
+                    (c["id"], chat_id),
+                ).fetchone()
+                if ja_enviado:
+                    continue
+                try:
+                    bot.send_message(
+                        chat_id,
+                        _formatar_mensagem_telegram(
+                            c, prefixo="Novo concurso aberto compatível com seu perfil:"
+                        ),
+                        disable_web_page_preview=True,
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO notificacoes_enviadas (concurso_id, chat_id, enviado_em) VALUES (?,?,?)",
+                        (c["id"], chat_id, datetime.now(_TZ_SP).isoformat(timespec="seconds")),
+                    )
+                    enviados += 1
+                    time.sleep(0.15)
+                except Exception:
+                    continue
+    return enviados
+
+
+def notificar_catalogo_para_chat(chat_id: int) -> int:
+    with banco() as db:
+        perfis = db.execute(
+            "SELECT * FROM perfis WHERE avisos_telegram = 1 AND telegram_chat_id = ?",
             (chat_id,),
-        ).fetchone()
-        if not perfil:
-            return 0
-        termos = _norm_texto(perfil["q"]).split()
-        concursos = db.execute(
-            "SELECT * FROM concursos WHERE exemplo = 0 AND situacao = 'Publicado' AND prazo >= ? ORDER BY prazo ASC",
-            (hoje_iso,),
         ).fetchall()
+    return _enviar_catalogo_para_perfis(perfis)
 
-        bot = telebot.TeleBot(token)
-        enviados = 0
-        for conc in concursos:
-            if perfil["uf"] and conc["uf"] != perfil["uf"]:
-                continue
-            if perfil["nivel"] and conc["nivel"] != "Vários" and conc["nivel"] != perfil["nivel"]:
-                continue
-            alvo = _norm_texto(
-                f"{conc['titulo']} {conc['orgao']} {conc['requisitos']} {conc['localizacao']}"
-            )
-            if not all(t in alvo for t in termos):
-                continue
-            ja_enviado = db.execute(
-                "SELECT 1 FROM notificacoes_enviadas WHERE concurso_id = ? AND chat_id = ?",
-                (conc["id"], chat_id),
-            ).fetchone()
-            if ja_enviado:
-                continue
-            try:
-                bot.send_message(chat_id, _formatar_mensagem_telegram(conc), disable_web_page_preview=True)
-                db.execute(
-                    "INSERT OR IGNORE INTO notificacoes_enviadas (concurso_id, chat_id, enviado_em) VALUES (?, ?, ?)",
-                    (conc["id"], chat_id, agora),
-                )
-                enviados += 1
-                time.sleep(0.15)
-            except Exception:
-                continue
-    return enviados
 
-def notificar_catalogo_para_perfil(perfil_id):
-    """Envia todos os concursos abertos do catálogo ainda não notificados para um perfil específico."""
-    if os.getenv("CAIO_NOTIFICAR_TELEGRAM") != "1":
-        return 0
-    token = os.getenv("TEL_TOKEN", "").strip()
-    if not token:
-        return 0
-    try:
-        import telebot
-    except ImportError:
-        return 0
-
-    agora = _agora_iso()
-    hoje_iso = _hoje_sp().isoformat()
+def notificar_catalogo_para_perfil(perfil_id: str) -> int:
     with banco() as db:
-        perfil = db.execute(
-            "SELECT id, q, uf, nivel, telegram_chat_id FROM perfis WHERE id = ? AND avisos_telegram = 1 AND telegram_chat_id IS NOT NULL",
+        perfis = db.execute(
+            "SELECT * FROM perfis WHERE id = ? AND avisos_telegram = 1 AND telegram_chat_id IS NOT NULL",
             (perfil_id,),
-        ).fetchone()
-        if not perfil:
-            return 0
-        chat_id = perfil["telegram_chat_id"]
-        termos = _norm_texto(perfil["q"]).split()
-        concursos = db.execute(
-            "SELECT * FROM concursos WHERE exemplo = 0 AND situacao = 'Publicado' AND prazo >= ? ORDER BY prazo ASC",
-            (hoje_iso,),
         ).fetchall()
-
-        bot = telebot.TeleBot(token)
-        enviados = 0
-        for conc in concursos:
-            if perfil["uf"] and conc["uf"] != perfil["uf"]:
-                continue
-            if perfil["nivel"] and conc["nivel"] != "Vários" and conc["nivel"] != perfil["nivel"]:
-                continue
-            alvo = _norm_texto(
-                f"{conc['titulo']} {conc['orgao']} {conc['requisitos']} {conc['localizacao']}"
-            )
-            if not all(t in alvo for t in termos):
-                continue
-            ja_enviado = db.execute(
-                "SELECT 1 FROM notificacoes_enviadas WHERE concurso_id = ? AND chat_id = ?",
-                (conc["id"], chat_id),
-            ).fetchone()
-            if ja_enviado:
-                continue
-            try:
-                bot.send_message(chat_id, _formatar_mensagem_telegram(conc), disable_web_page_preview=True)
-                db.execute(
-                    "INSERT OR IGNORE INTO notificacoes_enviadas (concurso_id, chat_id, enviado_em) VALUES (?, ?, ?)",
-                    (conc["id"], chat_id, agora),
-                )
-                enviados += 1
-                time.sleep(0.15)  # Evita limite de taxa (rate limit) da API do Telegram em envios em lote
-            except Exception:
-                continue
-    return enviados
-
-def ultima_coleta():
-    inicializar_banco()
-    with banco() as db:
-        row = db.execute("SELECT * FROM coletas ORDER BY id DESC LIMIT 1").fetchone()
-        return dict(row) if row else None
-
-
-def coleta_em_andamento():
-    return _COLETA_LOCK.locked()
+    return _enviar_catalogo_para_perfis(perfis)
 
 
 def executar_coleta_completa(
-    *,
-    limite_pci=30,
-    limite_ache=20,
-    limite_cnb=20,
-    enriquecer_pci=5,
-    enriquecer_ache=3,
-    enriquecer_cnb=3,
-    baixar_pdf=True,
-    publicar=True,
-):
-
-    """
-    Executa web scraping + PDF scraping amplo nos portais de concursos públicos,
-    mantendo apenas editais com inscrições ainda abertas (prazo >= hoje).
-    """
+    limite_pci: int = 20,
+    limite_ache: int = 20,
+    limite_cnb: int = 15,
+    baixar_pdf: bool = True,
+    publicar: bool = True,
+) -> dict:
     if not _COLETA_LOCK.acquire(blocking=False):
-        return {"em_andamento": True, "status": "em_andamento"}
+        return {"status": "em_andamento"}
 
     try:
-        from fontes.ache import coletar_ache
-        from fontes.cnb import coletar_cnb
-        from fontes.pci import coletar_pci
+        itens_pci = []
+        itens_ache = []
+        itens_cnb = []
+        pdfs_analisados = 0
+        detalhes = []
 
-        inicializar_banco()
-        fontes_config = [
-            ("PCI Concursos", lambda: coletar_pci(limite=limite_pci, enriquecer_detalhes=enriquecer_pci)),
-            ("Ache Concursos", lambda: coletar_ache(limite=limite_ache, enriquecer_pdf=enriquecer_ache if baixar_pdf else 0)),
-            ("Concursos no Brasil", lambda: coletar_cnb(limite=limite_cnb, enriquecer_pdf=enriquecer_cnb if baixar_pdf else 0)),
-        ]
+        try:
+            itens_pci = coletar_pci(
+                limite=limite_pci,
+                enriquecer=min(5, limite_pci),
+                baixar_pdf=baixar_pdf,
+            )
+            pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
+            detalhes.append(f"PCI: {len(itens_pci)}")
+        except Exception as exc:
+            detalhes.append(f"PCI indisponível ({exc.__class__.__name__})")
+        finally:
+            gc.collect()
 
-        total_encontrados = 0
-        total_inseridos = 0
-        total_atualizados = 0
-        total_pdfs = 0
-        todos_novos_ids = []
-        pendencias = []
-        itens_coletados = []
+        try:
+            itens_ache = coletar_ache(
+                limite=limite_ache,
+                enriquecer=min(10, limite_ache),
+                baixar_pdf=baixar_pdf,
+            )
+            pdfs_analisados += sum(1 for i in itens_ache if i.get("edital_pdf_url"))
+            detalhes.append(f"Ache: {len(itens_ache)}")
+        except Exception as exc:
+            detalhes.append(f"Ache indisponível ({exc.__class__.__name__})")
+        finally:
+            gc.collect()
 
-        for origem, coletor in fontes_config:
-            try:
-                registros, pend_fonte = coletor()
-                pendencias.extend(pend_fonte)
-                total_pdfs += sum(1 for r in registros if r.get("pdf_processado"))
-                itens, inseridos, atualizados, novos_ids = importar_lote(
-                    registros, origem, publicar=publicar, pular_invalidos=True
-                )
-                total_encontrados += len(itens)
-                total_inseridos += inseridos
-                total_atualizados += atualizados
-                todos_novos_ids.extend(novos_ids)
-                itens_coletados.extend(itens)
-            except (OSError, ValueError, TypeError) as exc:
-                pendencias.append(f"{origem}: {exc}")
+        try:
+            itens_cnb = coletar_cnb(
+                limite=limite_cnb,
+                enriquecer=min(5, limite_cnb),
+                baixar_pdf=baixar_pdf,
+            )
+            pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
+            detalhes.append(f"CNB: {len(itens_cnb)}")
+        except Exception as exc:
+            detalhes.append(f"CNB indisponível ({exc.__class__.__name__})")
+        finally:
+            gc.collect()
 
-        executado_em = _agora_iso()
-        status = "sucesso" if total_encontrados > 0 else "erro"
-        detalhes = "; ".join(pendencias[:5])[:500]
-        if publicar:
-            with banco() as db:
-                db.execute(
-                    """INSERT INTO coletas
-                       (executado_em, origem, status, encontrados, inseridos, atualizados, pdfs_processados, detalhes)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        executado_em,
-                        "Web + PDF Amplo (PCI, Ache Concursos, Concursos no Brasil)",
-                        status,
-                        total_encontrados,
-                        total_inseridos,
-                        total_atualizados,
-                        total_pdfs,
-                        detalhes,
-                    ),
-                )
-            notificar_novos_concursos(todos_novos_ids)
+        res_pci = importar_lote(itens_pci, origem="PCI Concursos", publicar=publicar)
+        res_ache = importar_lote(itens_ache, origem="Ache Concursos", publicar=publicar)
+        res_cnb = importar_lote(itens_cnb, origem="Concursos no Brasil", publicar=publicar)
+
+        total_encontrados = len(itens_pci) + len(itens_ache) + len(itens_cnb)
+        total_novos = res_pci["inseridos"] + res_ache["inseridos"] + res_cnb["inseridos"]
+        todos_novos_ids = res_pci["novos_ids"] + res_ache["novos_ids"] + res_cnb["novos_ids"]
+
+        _registrar_coleta(
+            origem="Web + PDF Amplo (PCI, Ache Concursos, Concursos no Brasil)",
+            encontrados=total_encontrados,
+            novos=total_novos,
+            pdfs=pdfs_analisados,
+            detalhes="; ".join(detalhes),
+        )
+
+        notificados = 0
+        if publicar and todos_novos_ids:
+            notificados = notificar_novos_concursos(todos_novos_ids)
+
+        gc.collect()
 
         return {
-            "em_andamento": False,
-            "executado_em": executado_em,
-            "status": status,
+            "status": "concluida",
             "encontrados": total_encontrados,
-            "inseridos": total_inseridos,
-            "atualizados": total_atualizados,
-            "pdfs_processados": total_pdfs,
-            "pendencias": pendencias,
-            "itens": itens_coletados,
+            "novos": total_novos,
+            "atualizados": res_pci["atualizados"] + res_ache["atualizados"] + res_cnb["atualizados"],
+            "encerrados_ignorados": (
+                res_pci["encerrados_ignorados"]
+                + res_ache["encerrados_ignorados"]
+                + res_cnb["encerrados_ignorados"]
+            ),
+            "pdfs_processados": pdfs_analisados,
+            "notificados_telegram": notificados,
+            "detalhes": detalhes,
         }
     finally:
         _COLETA_LOCK.release()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    fontes = parser.add_mutually_exclusive_group(required=True)
-    fontes.add_argument("arquivo", nargs="?", type=Path, help="Arquivo .pdf, .html ou .json")
-    fontes.add_argument("--pci", action="store_true", help="Consulta o portal PCI Concursos")
-    fontes.add_argument("--ache", action="store_true", help="Consulta o Ache Concursos (web + PDF scraping dos editais)")
-    fontes.add_argument("--cnb", action="store_true", help="Consulta o portal Concursos no Brasil")
-    fontes.add_argument("--todas", action="store_true", help="Executa coleta completa ampla (PCI + Ache + Concursos no Brasil)")
-    fontes.add_argument("--periodico", action="store_true", help="Executa coleta completa periodicamente a cada 6 horas")
-    fontes.add_argument("--api", help="Consulta uma API pública que retorna JSON")
-    parser.add_argument("--limite", type=int, default=80, help="Quantidade máxima por fonte (padrão: 80)")
-    parser.add_argument("--uf", help="Filtro opcional de UF para --pci (ex.: MG)")
-    parser.add_argument("--intervalo", type=int, default=360, help="Intervalo em minutos para --periodico (padrão: 360 = 6h)")
-    parser.add_argument("--sem-pdf", action="store_true", help="Não baixa nem analisa os editais em PDF")
-    parser.add_argument("--chave-api", help="Campo que contém os registros, por exemplo data.items")
-    parser.add_argument("--tabelas", action="store_true", help="Mostra as tabelas detectadas em um PDF")
-    parser.add_argument("--url", help="Link oficial para um único registro")
-    parser.add_argument("--publicar", action="store_true", help="Grava os registros validados no catálogo")
-    args = parser.parse_args()
-
-    if args.tabelas and (not args.arquivo or args.arquivo.suffix.lower() != ".pdf" or args.publicar):
-        parser.error("--tabelas exige um PDF local em modo de conferência.")
-    if args.intervalo < 5:
-        parser.error("--intervalo deve ser de pelo menos 5 minutos.")
-
-    if args.periodico:
-        while True:
-            resumo = executar_coleta_completa(
-                limite_pci=max(args.limite, 100),
-                limite_ache=max(args.limite, 80),
-                limite_cnb=max(args.limite, 80),
-                enriquecer_pci=30,
-                enriquecer_ache=25,
-                enriquecer_cnb=25,
-                baixar_pdf=not args.sem_pdf,
-                publicar=True,
-            )
-            print(
-                f"[{resumo.get('executado_em')}] status={resumo.get('status')} "
-                f"abertos={resumo.get('encontrados')} inseridos={resumo.get('inseridos')} "
-                f"atualizados={resumo.get('atualizados')} pdfs={resumo.get('pdfs_processados')}",
-                flush=True,
-            )
-            for pend in resumo.get("pendencias", []):
-                print(f"Aviso: {pend}", file=sys.stderr, flush=True)
-            time.sleep(args.intervalo * 60)
-
-    try:
-        if args.tabelas:
-            from extracao import inspecionar_tabelas
-            print(json.dumps(inspecionar_tabelas(args.arquivo), ensure_ascii=False, indent=2))
-            return
-        if args.todas:
-            resumo = executar_coleta_completa(
-                limite_pci=max(args.limite, 100),
-                limite_ache=max(args.limite, 80),
-                limite_cnb=max(args.limite, 80),
-                enriquecer_pci=25,
-                enriquecer_ache=20,
-                enriquecer_cnb=20,
-                baixar_pdf=not args.sem_pdf,
-                publicar=args.publicar,
-            )
-            for pend in resumo.get("pendencias", []):
-                print(f"Aviso: {pend}", file=sys.stderr)
-            itens = resumo["itens"]
-            if not itens:
-                raise ValueError("Nenhum concurso com inscrições abertas coletado nas fontes configuradas.")
-            print(json.dumps(itens, ensure_ascii=False, indent=2))
-            if args.publicar:
-                print(
-                    f"{resumo['inseridos']} inserido(s), {resumo['atualizados']} atualizado(s), "
-                    f"{resumo['pdfs_processados']} PDF(s) processado(s)."
-                )
-            else:
-                print("Conferência concluída. Para gravar o lote revisado, use --publicar.")
-            return
-        if args.pci:
-            from fontes.pci import coletar_pci
-            registros, pendencias = coletar_pci(limite=args.limite, uf_filtro=args.uf)
-            origem = "PCI Concursos"
-            for pendencia in pendencias:
-                print(f"Aviso: {pendencia}", file=sys.stderr)
-        elif args.ache:
-            from fontes.ache import coletar_ache
-            registros, pendencias = coletar_ache(limite=args.limite, enriquecer_pdf=20 if not args.sem_pdf else 0)
-            origem = "Ache Concursos"
-            for pendencia in pendencias:
-                print(f"Aviso: {pendencia}", file=sys.stderr)
-            if not registros:
-                raise ValueError("Nenhum edital coletado do Ache Concursos.")
-        elif args.cnb:
-            from fontes.cnb import coletar_cnb
-            registros, pendencias = coletar_cnb(limite=args.limite, enriquecer_pdf=20 if not args.sem_pdf else 0)
-            origem = "Concursos no Brasil"
-            for pendencia in pendencias:
-                print(f"Aviso: {pendencia}", file=sys.stderr)
-            if not registros:
-                raise ValueError("Nenhum edital coletado do Concursos no Brasil.")
-        elif args.api:
-            from fontes.api import ler_api
-            registros, origem = ler_api(args.api, args.chave_api), "API"
-        else:
-            registros, origem = ler_fonte(args.arquivo)
-        if args.url:
-            if len(registros) != 1:
-                raise ValueError("--url só se aplica a arquivos com um registro.")
-            registros[0] = dict(registros[0], url=args.url)
-        itens, inseridos, atualizados, _ = importar_lote(registros, origem, publicar=args.publicar, pular_invalidos=True)
-    except (OSError, ValueError, TypeError) as exc:
-        parser.exit(2, f"{exc}\n")
-
-    print(json.dumps(itens, ensure_ascii=False, indent=2))
-    if args.publicar:
-        print(f"{inseridos} inserido(s), {atualizados} atualizado(s), {len(itens) - inseridos - atualizados} sem alteração.")
-    else:
-        print("Conferência concluída. Para gravar o lote revisado, use --publicar.")
-
-
-if __name__ == "__main__":
-    main()
