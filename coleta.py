@@ -6,9 +6,7 @@ import time
 import unicodedata
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
-
 from banco import banco
-from extracao import extrair_pdf
 from fontes.ache import coletar_ache
 from fontes.cnb import coletar_cnb
 from fontes.pci import coletar_pci
