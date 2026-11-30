@@ -458,9 +458,9 @@ def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool):
 
 
 def executar_coleta_completa(
-    limite_pci: int = 12,
-    limite_ache: int = 12,
-    limite_cnb: int = 8,
+    limite_pci: int = 8,
+    limite_ache: int = 8,
+    limite_cnb: int = 6,
     baixar_pdf: bool = True,
     publicar: bool = True,
 ) -> dict:
@@ -468,6 +468,7 @@ def executar_coleta_completa(
         return {"status": "em_andamento"}
 
     try:
+        print("[COLETA] Iniciando varredura...", flush=True)
         itens_pci = []
         itens_ache = []
         itens_cnb = []
@@ -475,44 +476,53 @@ def executar_coleta_completa(
         detalhes = []
 
         try:
+            print("[COLETA] Coletando PCI...", flush=True)
             itens_pci = _chamar_coletor(
                 coletar_pci,
                 limite=limite_pci,
-                enriquecer=min(3, limite_pci),
+                enriquecer=1,
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
             detalhes.append(f"PCI: {len(itens_pci)}")
+            print(f"[COLETA] PCI OK ({len(itens_pci)})", flush=True)
         except Exception as exc:
-            detalhes.append(f"PCI indisponível ({exc.__class__.__name__}: {exc})")
+            detalhes.append(f"PCI indisponível ({exc.__class__.__name__})")
+            print(f"[COLETA] PCI ERRO: {exc.__class__.__name__}: {exc}", flush=True)
         finally:
             gc.collect()
 
         try:
+            print("[COLETA] Coletando Ache Concursos...", flush=True)
             itens_ache = _chamar_coletor(
                 coletar_ache,
                 limite=limite_ache,
-                enriquecer=min(3, limite_ache),
+                enriquecer=1,
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_ache if i.get("edital_pdf_url"))
             detalhes.append(f"Ache: {len(itens_ache)}")
+            print(f"[COLETA] Ache OK ({len(itens_ache)})", flush=True)
         except Exception as exc:
-            detalhes.append(f"Ache indisponível ({exc.__class__.__name__}: {exc})")
+            detalhes.append(f"Ache indisponível ({exc.__class__.__name__})")
+            print(f"[COLETA] Ache ERRO: {exc.__class__.__name__}: {exc}", flush=True)
         finally:
             gc.collect()
 
         try:
+            print("[COLETA] Coletando Concursos no Brasil...", flush=True)
             itens_cnb = _chamar_coletor(
                 coletar_cnb,
                 limite=limite_cnb,
-                enriquecer=min(3, limite_cnb),
+                enriquecer=1,
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
             detalhes.append(f"CNB: {len(itens_cnb)}")
+            print(f"[COLETA] CNB OK ({len(itens_cnb)})", flush=True)
         except Exception as exc:
-            detalhes.append(f"CNB indisponível ({exc.__class__.__name__}: {exc})")
+            detalhes.append(f"CNB indisponível ({exc.__class__.__name__})")
+            print(f"[COLETA] CNB ERRO: {exc.__class__.__name__}: {exc}", flush=True)
         finally:
             gc.collect()
 
@@ -524,7 +534,7 @@ def executar_coleta_completa(
         total_novos = res_pci["inseridos"] + res_ache["inseridos"] + res_cnb["inseridos"]
         todos_novos_ids = res_pci["novos_ids"] + res_ache["novos_ids"] + res_cnb["novos_ids"]
 
-        print("[COLETA]", "; ".join(detalhes), flush=True)
+        print("[COLETA] Finalizada:", "; ".join(detalhes), flush=True)
         _registrar_coleta(
             origem="Web + PDF Amplo (PCI, Ache Concursos, Concursos no Brasil)",
             encontrados=total_encontrados,
