@@ -248,7 +248,6 @@ def importar_lote(itens: list[dict], origem: str = "Coleta automática", publica
         "novos_ids": novos_ids,
     }
 
-print("[COLETA]", "; ".join(detalhes), flush=True)
 
 def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, detalhes: str = "") -> None:
     agora = datetime.now(_TZ_SP).isoformat(timespec="seconds")
@@ -271,6 +270,7 @@ def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, deta
             f"INSERT INTO coletas ({', '.join(cols_usar)}) VALUES ({placeholders})",
             valores,
         )
+
 
 def ultima_coleta():
     with banco() as db:
@@ -506,6 +506,7 @@ def executar_coleta_completa(
         total_novos = res_pci["inseridos"] + res_ache["inseridos"] + res_cnb["inseridos"]
         todos_novos_ids = res_pci["novos_ids"] + res_ache["novos_ids"] + res_cnb["novos_ids"]
 
+        print("[COLETA]", "; ".join(detalhes), flush=True)
         _registrar_coleta(
             origem="Web + PDF Amplo (PCI, Ache Concursos, Concursos no Brasil)",
             encontrados=total_encontrados,
