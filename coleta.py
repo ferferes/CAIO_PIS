@@ -1,4 +1,5 @@
 import gc
+import inspect
 import os
 import re
 import threading
@@ -442,6 +443,20 @@ def notificar_catalogo_para_perfil(perfil_id: str) -> int:
     return _enviar_catalogo_para_perfis(perfis)
 
 
+def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool):
+    params = inspect.signature(fn).parameters
+    kwargs = {}
+    if "limite" in params:
+        kwargs["limite"] = limite
+    if "enriquecer" in params:
+        kwargs["enriquecer"] = enriquecer
+    if "baixar_pdf" in params:
+        kwargs["baixar_pdf"] = baixar_pdf
+    if "pdf" in params:
+        kwargs["pdf"] = baixar_pdf
+    return fn(**kwargs)
+
+
 def executar_coleta_completa(
     limite_pci: int = 12,
     limite_ache: int = 12,
@@ -460,7 +475,8 @@ def executar_coleta_completa(
         detalhes = []
 
         try:
-            itens_pci = coletar_pci(
+            itens_pci = _chamar_coletor(
+                coletar_pci,
                 limite=limite_pci,
                 enriquecer=min(3, limite_pci),
                 baixar_pdf=baixar_pdf,
@@ -468,12 +484,13 @@ def executar_coleta_completa(
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
             detalhes.append(f"PCI: {len(itens_pci)}")
         except Exception as exc:
-            detalhes.append(f"PCI indisponível ({exc.__class__.__name__})")
+            detalhes.append(f"PCI indisponível ({exc.__class__.__name__}: {exc})")
         finally:
             gc.collect()
 
         try:
-            itens_ache = coletar_ache(
+            itens_ache = _chamar_coletor(
+                coletar_ache,
                 limite=limite_ache,
                 enriquecer=min(3, limite_ache),
                 baixar_pdf=baixar_pdf,
@@ -481,12 +498,13 @@ def executar_coleta_completa(
             pdfs_analisados += sum(1 for i in itens_ache if i.get("edital_pdf_url"))
             detalhes.append(f"Ache: {len(itens_ache)}")
         except Exception as exc:
-            detalhes.append(f"Ache indisponível ({exc.__class__.__name__})")
+            detalhes.append(f"Ache indisponível ({exc.__class__.__name__}: {exc})")
         finally:
             gc.collect()
 
         try:
-            itens_cnb = coletar_cnb(
+            itens_cnb = _chamar_coletor(
+                coletar_cnb,
                 limite=limite_cnb,
                 enriquecer=min(3, limite_cnb),
                 baixar_pdf=baixar_pdf,
@@ -494,7 +512,7 @@ def executar_coleta_completa(
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
             detalhes.append(f"CNB: {len(itens_cnb)}")
         except Exception as exc:
-            detalhes.append(f"CNB indisponível ({exc.__class__.__name__})")
+            detalhes.append(f"CNB indisponível ({exc.__class__.__name__}: {exc})")
         finally:
             gc.collect()
 
