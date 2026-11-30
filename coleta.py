@@ -92,11 +92,11 @@ def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_pra
     try:
         dia = date.fromisoformat(prazo)
     except ValueError as exc:
-        raise ValueError("Prazo inválido; use YYYY-MM-DD.") from exc
+        raise ValueError(f"Prazo inválido ({prazo!r}); use YYYY-MM-DD.") from exc
     if exigir_prazo_futuro and dia < _hoje_sp():
         raise EditalEncerradoError(f"Prazo encerrado em {prazo}.")
     if not url.startswith(("http://", "https://")):
-        raise ValueError("URL oficial inválida.")
+        raise ValueError(f"URL oficial inválida ({url!r}).")
 
     pdf_url = _limpar(item.get("edital_pdf_url"), 500)
     if pdf_url and not pdf_url.startswith(("http://", "https://")):
@@ -242,6 +242,12 @@ def importar_lote(itens: list[dict], origem: str = "Coleta automática", publica
                     novos_ids.append(cid)
             else:
                 atualizados += 1
+
+    print(
+        f"[IMPORTAR {origem}] recebidos={len(itens)} inseridos={inseridos} "
+        f"atualizados={atualizados} encerrados={encerrados} erros={erros[:2]}",
+        flush=True,
+    )
 
     return {
         "origem": origem,
@@ -513,6 +519,8 @@ def executar_coleta_completa(
                 baixar_pdf=baixar_pdf,
                 timeout_seg=30,
             )
+            if itens_pci:
+                print("[COLETA] Amostra PCI[0]:", itens_pci[0], flush=True)
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
             detalhes.append(f"PCI: {len(itens_pci)}")
             print(f"[COLETA] PCI OK ({len(itens_pci)})", flush=True)
@@ -555,6 +563,8 @@ def executar_coleta_completa(
                 baixar_pdf=baixar_pdf,
                 timeout_seg=25,
             )
+            if itens_cnb:
+                print("[COLETA] Amostra CNB[0]:", itens_cnb[0], flush=True)
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
             detalhes.append(f"CNB: {len(itens_cnb)}")
             print(f"[COLETA] CNB OK ({len(itens_cnb)})", flush=True)
