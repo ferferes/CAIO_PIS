@@ -252,12 +252,20 @@ def importar_lote(itens: list[dict], origem: str = "Coleta automática", publica
 def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, detalhes: str = "") -> None:
     agora = datetime.now(_TZ_SP).isoformat(timespec="seconds")
     with banco() as db:
-        db.execute(
-            """INSERT INTO coletas (executado_em, origem, encontrados, novos, pdfs_processados, detalhes)
-               VALUES (?,?,?,?,?,?)""",
-            (agora, origem, encontrados, novos, pdfs, _limpar(detalhes, 400)),
-        )
-
+        cols = {row["name"] for row in db.execute("PRAGMA table_info(coletas)").fetchall()}
+        col_novos = "novos" if "novos" in cols else ("inseridos" if "inseridos" in cols else None)
+        if col_novos:
+            db.execute(
+                f"""INSERT INTO coletas (executado_em, origem, encontrados, {col_novos}, pdfs_processados, detalhes)
+                   VALUES (?,?,?,?,?,?)""",
+                (agora, origem, encontrados, novos, pdfs, _limpar(detalhes, 400)),
+            )
+        else:
+            db.execute(
+                """INSERT INTO coletas (executado_em, origem, encontrados, pdfs_processados, detalhes)
+                   VALUES (?,?,?,?,?)""",
+                (agora, origem, encontrados, pdfs, _limpar(detalhes, 400)),
+            )
 
 def ultima_coleta():
     with banco() as db:
