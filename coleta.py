@@ -72,6 +72,9 @@ def _sigla_orgao(orgao: str) -> str:
 
 
 def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_prazo_futuro: bool = True) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("Item inválido (não é dicionário).")
+
     titulo = _limpar(item.get("titulo"), 220)
     orgao = _limpar(item.get("orgao"), 180)
     uf = _limpar(item.get("uf"), 4).upper()
@@ -443,7 +446,25 @@ def notificar_catalogo_para_perfil(perfil_id: str) -> int:
     return _enviar_catalogo_para_perfis(perfis)
 
 
-def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool):
+def _extrair_lista_itens(retorno) -> list[dict]:
+    if isinstance(retorno, list):
+        return [x for x in retorno if isinstance(x, dict)]
+    if isinstance(retorno, tuple) and retorno:
+        for elem in retorno:
+            if isinstance(elem, list):
+                return [x for x in elem if isinstance(x, dict)]
+    if isinstance(retorno, dict):
+        for chave in ("itens", "concursos", "resultados", "dados", "items"):
+            val = retorno.get(chave)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        for val in retorno.values():
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool) -> list[dict]:
     params = inspect.signature(fn).parameters
     kwargs = {}
     if "limite" in params:
@@ -454,7 +475,8 @@ def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool):
         kwargs["baixar_pdf"] = baixar_pdf
     if "pdf" in params:
         kwargs["pdf"] = baixar_pdf
-    return fn(**kwargs)
+    res = fn(**kwargs)
+    return _extrair_lista_itens(res)
 
 
 def executar_coleta_completa(
