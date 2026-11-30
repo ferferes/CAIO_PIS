@@ -2,6 +2,9 @@ import asyncio
 import os
 import secrets
 import unicodedata
+import threading
+
+from coleta import notificar_catalogo_para_perfil
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from html import escape
