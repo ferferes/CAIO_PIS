@@ -1,3 +1,4 @@
+import concurrent.futures
 import gc
 import inspect
 import os
@@ -464,7 +465,7 @@ def _extrair_lista_itens(retorno) -> list[dict]:
     return []
 
 
-def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool) -> list[dict]:
+def _chamar_coletor_com_timeout(fn, limite: int, enriquecer: int, baixar_pdf: bool, timeout_seg: int = 25) -> list[dict]:
     params = inspect.signature(fn).parameters
     kwargs = {}
     if "limite" in params:
@@ -475,14 +476,20 @@ def _chamar_coletor(fn, limite: int, enriquecer: int, baixar_pdf: bool) -> list[
         kwargs["baixar_pdf"] = baixar_pdf
     if "pdf" in params:
         kwargs["pdf"] = baixar_pdf
-    res = fn(**kwargs)
-    return _extrair_lista_itens(res)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn, **kwargs)
+    try:
+        res = future.result(timeout=timeout_seg)
+        return _extrair_lista_itens(res)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def executar_coleta_completa(
-    limite_pci: int = 8,
+    limite_pci: int = 12,
     limite_ache: int = 8,
-    limite_cnb: int = 6,
+    limite_cnb: int = 8,
     baixar_pdf: bool = True,
     publicar: bool = True,
 ) -> dict:
@@ -499,15 +506,19 @@ def executar_coleta_completa(
 
         try:
             print("[COLETA] Coletando PCI...", flush=True)
-            itens_pci = _chamar_coletor(
+            itens_pci = _chamar_coletor_com_timeout(
                 coletar_pci,
                 limite=limite_pci,
-                enriquecer=1,
+                enriquecer=2,
                 baixar_pdf=baixar_pdf,
+                timeout_seg=30,
             )
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
             detalhes.append(f"PCI: {len(itens_pci)}")
             print(f"[COLETA] PCI OK ({len(itens_pci)})", flush=True)
+        except concurrent.futures.TimeoutError:
+            detalhes.append("PCI timeout (30s)")
+            print("[COLETA] PCI TIMEOUT (30s)", flush=True)
         except Exception as exc:
             detalhes.append(f"PCI indisponível ({exc.__class__.__name__})")
             print(f"[COLETA] PCI ERRO: {exc.__class__.__name__}: {exc}", flush=True)
@@ -516,15 +527,19 @@ def executar_coleta_completa(
 
         try:
             print("[COLETA] Coletando Ache Concursos...", flush=True)
-            itens_ache = _chamar_coletor(
+            itens_ache = _chamar_coletor_com_timeout(
                 coletar_ache,
                 limite=limite_ache,
-                enriquecer=1,
-                baixar_pdf=baixar_pdf,
+                enriquecer=0,
+                baixar_pdf=False,
+                timeout_seg=25,
             )
             pdfs_analisados += sum(1 for i in itens_ache if i.get("edital_pdf_url"))
             detalhes.append(f"Ache: {len(itens_ache)}")
             print(f"[COLETA] Ache OK ({len(itens_ache)})", flush=True)
+        except concurrent.futures.TimeoutError:
+            detalhes.append("Ache timeout (25s)")
+            print("[COLETA] Ache TIMEOUT (25s) - pulando para CNB", flush=True)
         except Exception as exc:
             detalhes.append(f"Ache indisponível ({exc.__class__.__name__})")
             print(f"[COLETA] Ache ERRO: {exc.__class__.__name__}: {exc}", flush=True)
@@ -533,15 +548,19 @@ def executar_coleta_completa(
 
         try:
             print("[COLETA] Coletando Concursos no Brasil...", flush=True)
-            itens_cnb = _chamar_coletor(
+            itens_cnb = _chamar_coletor_com_timeout(
                 coletar_cnb,
                 limite=limite_cnb,
                 enriquecer=1,
                 baixar_pdf=baixar_pdf,
+                timeout_seg=25,
             )
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
             detalhes.append(f"CNB: {len(itens_cnb)}")
             print(f"[COLETA] CNB OK ({len(itens_cnb)})", flush=True)
+        except concurrent.futures.TimeoutError:
+            detalhes.append("CNB timeout (25s)")
+            print("[COLETA] CNB TIMEOUT (25s)", flush=True)
         except Exception as exc:
             detalhes.append(f"CNB indisponível ({exc.__class__.__name__})")
             print(f"[COLETA] CNB ERRO: {exc.__class__.__name__}: {exc}", flush=True)
