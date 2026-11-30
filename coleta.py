@@ -42,6 +42,15 @@ def _normalizar_texto(texto: str) -> str:
     )
 
 
+def _parse_prazo(prazo_str: str) -> date:
+    texto = _limpar(prazo_str, 20)
+    m_br = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", texto)
+    if m_br:
+        dia, mes, ano = map(int, m_br.groups())
+        return date(ano, mes, dia)
+    return date.fromisoformat(texto[:10])
+
+
 def _chave_orgao_normalizada(orgao: str) -> str:
     texto = (orgao or "").strip()
     texto = re.sub(
@@ -80,7 +89,7 @@ def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_pra
     orgao = _limpar(item.get("orgao"), 180)
     uf = _limpar(item.get("uf"), 4).upper()
     nivel = _limpar(item.get("nivel"), 40)
-    prazo = _limpar(item.get("prazo"), 20)
+    prazo_bruto = _limpar(item.get("prazo"), 20)
     url = _limpar(item.get("url"), 500)
 
     if not titulo or not orgao:
@@ -90,11 +99,11 @@ def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_pra
     if nivel not in NIVEIS:
         nivel = "Vários"
     try:
-        dia = date.fromisoformat(prazo)
+        dia = _parse_prazo(prazo_bruto)
     except ValueError as exc:
-        raise ValueError(f"Prazo inválido ({prazo!r}); use YYYY-MM-DD.") from exc
+        raise ValueError(f"Prazo inválido ({prazo_bruto!r}).") from exc
     if exigir_prazo_futuro and dia < _hoje_sp():
-        raise EditalEncerradoError(f"Prazo encerrado em {prazo}.")
+        raise EditalEncerradoError(f"Prazo encerrado em {dia.isoformat()}.")
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"URL oficial inválida ({url!r}).")
 
@@ -112,7 +121,7 @@ def normalizar_edital(item: dict, origem: str = "Coleta automática", exigir_pra
         "remuneracao": _limpar(item.get("remuneracao"), 120),
         "jornada": _limpar(item.get("jornada"), 120),
         "requisitos": _limpar(item.get("requisitos"), 420),
-        "prazo": prazo,
+        "prazo": dia.isoformat(),
         "url": url,
         "edital_pdf_url": pdf_url,
         "origem": _limpar(item.get("origem") or origem, 100),
@@ -519,8 +528,6 @@ def executar_coleta_completa(
                 baixar_pdf=baixar_pdf,
                 timeout_seg=30,
             )
-            if itens_pci:
-                print("[COLETA] Amostra PCI[0]:", itens_pci[0], flush=True)
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
             detalhes.append(f"PCI: {len(itens_pci)}")
             print(f"[COLETA] PCI OK ({len(itens_pci)})", flush=True)
@@ -563,8 +570,6 @@ def executar_coleta_completa(
                 baixar_pdf=baixar_pdf,
                 timeout_seg=25,
             )
-            if itens_cnb:
-                print("[COLETA] Amostra CNB[0]:", itens_cnb[0], flush=True)
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
             detalhes.append(f"CNB: {len(itens_cnb)}")
             print(f"[COLETA] CNB OK ({len(itens_cnb)})", flush=True)
