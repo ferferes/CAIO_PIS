@@ -251,21 +251,25 @@ def importar_lote(itens: list[dict], origem: str = "Coleta automática", publica
 
 def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, detalhes: str = "") -> None:
     agora = datetime.now(_TZ_SP).isoformat(timespec="seconds")
+    candidatos = {
+        "executado_em": agora,
+        "origem": origem,
+        "encontrados": encontrados,
+        "novos": novos,
+        "inseridos": novos,
+        "pdfs_processados": pdfs,
+        "status": "Concluída",
+        "detalhes": _limpar(detalhes, 400),
+    }
     with banco() as db:
-        cols = {row["name"] for row in db.execute("PRAGMA table_info(coletas)").fetchall()}
-        col_novos = "novos" if "novos" in cols else ("inseridos" if "inseridos" in cols else None)
-        if col_novos:
-            db.execute(
-                f"""INSERT INTO coletas (executado_em, origem, encontrados, {col_novos}, pdfs_processados, detalhes)
-                   VALUES (?,?,?,?,?,?)""",
-                (agora, origem, encontrados, novos, pdfs, _limpar(detalhes, 400)),
-            )
-        else:
-            db.execute(
-                """INSERT INTO coletas (executado_em, origem, encontrados, pdfs_processados, detalhes)
-                   VALUES (?,?,?,?,?)""",
-                (agora, origem, encontrados, pdfs, _limpar(detalhes, 400)),
-            )
+        cols_tabela = [row["name"] for row in db.execute("PRAGMA table_info(coletas)").fetchall()]
+        cols_usar = [c for c in cols_tabela if c in candidatos]
+        placeholders = ",".join("?" for _ in cols_usar)
+        valores = [candidatos[c] for c in cols_usar]
+        db.execute(
+            f"INSERT INTO coletas ({', '.join(cols_usar)}) VALUES ({placeholders})",
+            valores,
+        )
 
 def ultima_coleta():
     with banco() as db:
