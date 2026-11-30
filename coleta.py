@@ -248,6 +248,7 @@ def importar_lote(itens: list[dict], origem: str = "Coleta automática", publica
         "novos_ids": novos_ids,
     }
 
+print("[COLETA]", "; ".join(detalhes), flush=True)
 
 def _registrar_coleta(origem: str, encontrados: int, novos: int, pdfs: int, detalhes: str = "") -> None:
     agora = datetime.now(_TZ_SP).isoformat(timespec="seconds")
