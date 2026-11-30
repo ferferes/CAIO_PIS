@@ -55,7 +55,7 @@ async def _loop_coleta_periodica():
         try:
             await run_in_threadpool(
                 executar_coleta_completa,
-                limite_pci=20, limite_ache=20, limite_cnb=15,
+                limite_pci=12, limite_ache=12, limite_cnb=8,
                 baixar_pdf=True, publicar=True,
             )
         except Exception:

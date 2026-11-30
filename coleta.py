@@ -6,6 +6,7 @@ import time
 import unicodedata
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+
 from banco import banco
 from fontes.ache import coletar_ache
 from fontes.cnb import coletar_cnb
@@ -41,21 +42,18 @@ def _normalizar_texto(texto: str) -> str:
 
 def _chave_orgao_normalizada(orgao: str) -> str:
     texto = (orgao or "").strip()
-    # Remove prefixos jornalísticos como "Concurso ", "Edital ", "Processo Seletivo "
     texto = re.sub(
         r"^(?:concurso(?:\s+p[úu]blico)?|processo\s+seletivo|edital(?:\s+de\s+abertura)?)\s+",
         "",
         texto,
         flags=re.IGNORECASE,
     )
-    # Corta tudo a partir de verbos de notícia ("abre", "sai", "realiza", "lança", "retifica", "reabre")
     texto = re.split(
         r"\s+(?:abre|abrem|sai|saiu|realiza|lan[çc]a|retifica|retificam|reabre|tem|é\s+aberto)\b",
         texto,
         maxsplit=1,
         flags=re.IGNORECASE,
     )[0]
-    # Remove sufixos como "-SP 2026", "(SP)", "2026/2027"
     texto = re.sub(r"[-–]\s*[A-Z]{2}\b.*$", "", texto)
     texto = re.sub(r"\([A-Z]{2}\).*$", "", texto)
     texto = re.sub(r"\b20\d{2}(?:/20\d{2})?\b.*$", "", texto)
@@ -432,9 +430,9 @@ def notificar_catalogo_para_perfil(perfil_id: str) -> int:
 
 
 def executar_coleta_completa(
-    limite_pci: int = 20,
-    limite_ache: int = 20,
-    limite_cnb: int = 15,
+    limite_pci: int = 12,
+    limite_ache: int = 12,
+    limite_cnb: int = 8,
     baixar_pdf: bool = True,
     publicar: bool = True,
 ) -> dict:
@@ -451,7 +449,7 @@ def executar_coleta_completa(
         try:
             itens_pci = coletar_pci(
                 limite=limite_pci,
-                enriquecer=min(5, limite_pci),
+                enriquecer=min(3, limite_pci),
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_pci if i.get("edital_pdf_url"))
@@ -464,7 +462,7 @@ def executar_coleta_completa(
         try:
             itens_ache = coletar_ache(
                 limite=limite_ache,
-                enriquecer=min(10, limite_ache),
+                enriquecer=min(3, limite_ache),
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_ache if i.get("edital_pdf_url"))
@@ -477,7 +475,7 @@ def executar_coleta_completa(
         try:
             itens_cnb = coletar_cnb(
                 limite=limite_cnb,
-                enriquecer=min(5, limite_cnb),
+                enriquecer=min(3, limite_cnb),
                 baixar_pdf=baixar_pdf,
             )
             pdfs_analisados += sum(1 for i in itens_cnb if i.get("edital_pdf_url"))
